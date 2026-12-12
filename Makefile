@@ -1,4 +1,4 @@
-.PHONY: cluster deploy up chaos down load test
+.PHONY: cluster deploy up chaos burst down load test
 
 KUBECONFIG_PATH = $$(terraform -chdir=deploy/terraform output -raw kubeconfig_path)
 
@@ -16,6 +16,9 @@ up: cluster deploy   ## Everything: cluster + deploy
 
 chaos:     ## Pod kill, rolling restart and Redis outage, each under load
 	KUBECONFIG=$(KUBECONFIG_PATH) scripts/chaos.sh all
+
+burst:     ## 1,000 identical payments at once; fails unless the payment runs exactly once
+	python scripts/burst.py --base http://localhost:8080 --n 1000
 
 load:      ## Send mixed traffic to the cluster
 	python scripts/load.py --base http://localhost:8080 --seconds 60
