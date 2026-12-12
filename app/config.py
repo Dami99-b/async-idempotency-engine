@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     redis_timeout: float = 1.0
     redis_connect_timeout: float = 0.5
     redis_retries: int = 1
+    redis_max_connections: int = 100
+    redis_pool_timeout: float = 5.0
 
     idempotency_ttl: int = 86400
     idempotency_lock_ttl: int = 300

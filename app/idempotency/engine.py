@@ -60,22 +60,31 @@ class IdempotencyEngine:
         # Fail fast and let the circuit breaker handle outages. redis-py's
         # default retry policy (many retries with exponential backoff) would
         # hold every request open for seconds while Redis is down.
+        #
+        # The pool blocks instead of raising when every connection is busy.
+        # redis-py's default async pool allows 100 connections and raises
+        # "Too many connections" past that, so a burst of more than 100
+        # concurrent requests produced errors that tripped the breaker and
+        # switched idempotency off exactly when a wave of duplicates arrived.
         options = dict(
             socket_timeout=settings.redis_timeout,
             socket_connect_timeout=settings.redis_connect_timeout,
             retry=Retry(NoBackoff(), settings.redis_retries),
             decode_responses=True,
+            max_connections=settings.redis_max_connections,
+            timeout=settings.redis_pool_timeout,
         )
         if settings.redis_url:
-            self.redis_client = redis.from_url(settings.redis_url, **options)
+            pool = redis.BlockingConnectionPool.from_url(settings.redis_url, **options)
         else:
-            self.redis_client = redis.Redis(
+            pool = redis.BlockingConnectionPool(
                 host=settings.redis_host,
                 port=settings.redis_port,
                 db=settings.redis_db,
                 password=settings.redis_password,
                 **options,
             )
+        self.redis_client = redis.Redis(connection_pool=pool)
         try:
             await self.redis_client.ping()
         except TRANSIENT_ERRORS:

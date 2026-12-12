@@ -119,9 +119,33 @@ async def test_redis_client_fails_fast():
     with patch("app.idempotency.engine.redis.Redis") as redis_cls:
         redis_cls.return_value.ping = AsyncMock()
         await engine.connect()
-        kwargs = redis_cls.call_args.kwargs
+        kwargs = redis_cls.call_args.kwargs["connection_pool"].connection_kwargs
     engine.redis_client = None
 
     assert kwargs["socket_connect_timeout"] == settings.redis_connect_timeout
     assert kwargs["socket_timeout"] == settings.redis_timeout
     assert kwargs["retry"]._retries == settings.redis_retries
+
+
+@pytest.mark.asyncio
+async def test_connection_pool_waits_instead_of_failing_when_busy():
+    """More concurrent requests than pool connections must queue, not raise.
+
+    A raising pool turned a burst of >100 duplicates into "Too many connections"
+    errors, which opened the breaker and let every duplicate through.
+    """
+    import redis.asyncio as redis
+    from unittest.mock import AsyncMock, patch
+
+    from app.config import settings
+    from app.idempotency.engine import engine
+
+    with patch("app.idempotency.engine.redis.Redis") as redis_cls:
+        redis_cls.return_value.ping = AsyncMock()
+        await engine.connect()
+        pool = redis_cls.call_args.kwargs["connection_pool"]
+    engine.redis_client = None
+
+    assert isinstance(pool, redis.BlockingConnectionPool)
+    assert pool.max_connections == settings.redis_max_connections
+    assert pool.timeout == settings.redis_pool_timeout
