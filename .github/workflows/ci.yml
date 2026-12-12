@@ -90,6 +90,12 @@ jobs:
           SPREAD=$(kubectl -n idempotency get pods -l app=api -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | wc -l)
           echo "::notice title=Cluster::$NODES nodes; 3 API replicas across $SPREAD nodes; Prometheus and Grafana running"
 
+      - name: 1,000 concurrent duplicate payments run exactly once
+        run: |
+          set -o pipefail
+          python scripts/burst.py --base http://localhost:8080 --n 1000 | tee burst.txt
+          while read -r line; do echo "::notice title=Burst::$line"; done < burst.txt
+
       - name: Resilience scenarios under load
         run: |
           scripts/chaos.sh all

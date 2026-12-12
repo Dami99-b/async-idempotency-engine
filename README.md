@@ -34,7 +34,7 @@ Real output from a local run (Redis 7, one Uvicorn worker):
 
 **Decorator**: The `@idempotent` decorator wraps FastAPI route handlers. It extracts the `X-Idempotency-Key` header, computes a SHA-256 hash of the request payload, and coordinates with the engine.
 
-**Engine**: Manages Redis interactions through `pybreaker` circuit breakers. On Redis failure (network partition, instance crash), the breaker opens and requests pass through unprotected rather than failing hard.
+**Engine**: Manages Redis interactions through a small asyncio-native circuit breaker (see *A note on the circuit breaker* below). On Redis failure (network partition, instance crash), the breaker opens and requests pass through unprotected rather than failing hard.
 
 **Payload Hashing**: SHA-256 fingerprint of the JSON body. If the same idempotency key arrives with a different payload, the engine rejects it with `400 Bad Request`—this prevents malicious or accidental payload tampering.
 
@@ -102,6 +102,7 @@ docker compose start redis     # breaker closes again after the timeout
 
 ```bash
 make up      # terraform apply + ansible-playbook: cluster, API, Redis, Prometheus, Grafana
+make burst   # 1,000 identical payments at once; fails unless the payment runs exactly once
 make chaos   # pod kill, rolling restart and Redis outage, each under load
 make down    # terraform destroy
 ```
@@ -110,7 +111,7 @@ Requires Docker, kind, kubectl, Terraform, and `pip install ansible-core kuberne
 
 ### One pipeline for everything
 
-The `CI` workflow runs the unit tests and then the full deployment on every change. It finishes with three resilience scenarios, each under load from 10 concurrent clients (results from one run):
+The `CI` workflow runs the unit tests and then the full deployment on every change. It sends 1,000 identical payment requests at the same moment and fails the build unless the payment runs exactly once, then finishes with three resilience scenarios, each under load from 10 concurrent clients (results from one run):
 
 | Scenario | 200 | 409 | 400 | Failed requests |
 |---|---|---|---|---|
@@ -131,6 +132,18 @@ The first full run passed the pod kill and the rolling restart, but the Redis ou
 1. **Hidden client retries.** redis-py's current default retries a failed command 10 times with exponential backoff, so every request hung while Redis was down. The client now fails fast (0.5 s connect timeout, 1 s socket timeout, one immediate retry) and leaves outages to the circuit breaker.
 2. **Half-open let every request through.** After the reset timeout, all waiting requests probed Redis at once. The breaker now lets exactly one probe through: success closes it, failure reopens it immediately.
 3. **Probes depended on Redis.** `/health` pinged Redis, so Kubernetes marked the pods unhealthy during the outage even though they were serving in degraded mode. Liveness and readiness now use `/livez`, which checks only the process. `/health` still reports Redis status.
+
+### What a 1,000-request burst found
+
+The chaos runs use 10 clients, so no API process ever needed more than a handful of Redis connections at once. Sending 1,000 identical payment requests at the same moment exposed a fourth problem. redis-py's async connection pool allows at most 100 connections by default and raises `Too many connections` beyond that. Five of those errors in a row opened the circuit breaker, and from then on the engine let every request through in degraded mode, so the duplicates ran. In local runs (Redis 7.0, three API processes) the payment ran **between 623 and 697 times** instead of once, and **834 times** with a single process. With 200 concurrent requests across three processes, it still ran exactly once.
+
+The engine now uses a blocking connection pool: during a burst, requests wait briefly for a free connection (`REDIS_POOL_TIMEOUT`, 5 s by default) instead of failing, so only a real Redis failure can open the breaker. The same burst now runs the payment exactly once, and `scripts/burst.py` repeats the check against the Kubernetes deployment in CI on every change:
+
+```bash
+python scripts/burst.py --base http://localhost:8080 --n 1000   # or: make burst
+```
+
+The lesson: the engine treated "too busy" the same as "Redis is down", and failing open turned that into duplicate work. Degraded mode keeps the service up, which suits this demo, but for real payments the safer choice is to fail closed and return 503 while Redis is unreachable.
 
 ## Tech Stack
 
